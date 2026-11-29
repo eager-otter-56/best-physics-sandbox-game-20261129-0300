@@ -2,55 +2,35 @@
 [![rank](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/eager-otter-56/best-physics-sandbox-game-20261129-0300/rank.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
 [![reward](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/eager-otter-56/best-physics-sandbox-game-20261129-0300/reward.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
 
-# Topple & Torque — Crashworks Yard
+# TOPPLE & TORQUE — Crashworks Yard
 
-An original, fully offline physics sandbox game built for the make.fun bounty
-**best-physics-sandbox-game-20261129-0300**
-(https://make.fun/bounty/best-physics-sandbox-game-20261129-0300).
+A 2D physics sandbox game for the [make.fun bounty "Make the best physics sandbox game"](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300). Build with beams, blocks, balls, wheels, springs and pins — then topple towers, bridge pits and smash pyramids with a custom rigid-body engine (stacking, SAT collisions, pin joints, springs, bombs). No physics library; everything from scratch.
 
-Build it. Pin it. Spring it. Then knock it all down. The Crashworks Yard is a
-construction sandbox running on a rigid-body engine written from scratch for
-this game — SAT box collision, circle tests, an iterative impulse solver with
-Coulomb friction, Baumgarte stabilisation, sleeping bodies, pin joints,
-spring links and radial bomb blasts. No physics library, no assets: every
-texture is drawn in code and every sound is synthesized with WebAudio.
+## Play
 
-## The challenges
+Open `game/index.html` in a desktop browser, or serve it locally:
 
-- **Topple the Tower** — a five-storey tower of wood and steel wears the
-  golden STAR CRATE. Swing the 16-ton wrecking ball on its spring, drop
-  bombs, or build a ram — land the crate in the green GOAL pad for +1000.
-- **Bridge Run** — a car waits on a cliff above a pit. Lay beams across the
-  gap, pin the ends, press DRIVE and watch your bridge hold (or not).
-- **Pyramid Smash** — a bright pyramid of crates on a steel shelf, a crane
-  ball on a spring. Knock 10 or more crates off for the clear.
-- **Free Yard** — no rules. Build it tall, build it weird, then wreck it.
+```sh
+node serve.ts
+# → http://localhost:8080
+```
 
-## How it plays
+- **1–9** pick a tool (beam, block, ball, wheel, spring, pin, bomb, grab, erase)
+- **Drag** to place beams and blocks; click to drop balls and wheels
+- **SPACE** play / pause · **B** bomb · **C** car · **D** drive · **G** flip gravity · **R** reset
+- **M** cycles the build material (wood / steel / rubber / ice)
 
-- **Tools (keys 1–9):** BEAM (drag to draw a plank at any angle), BLOCK
-  (drag to size a crate), BALL, WHEEL, SPRING (click two bodies to link
-  them), PIN (pin a body to the world or to another body), BOMB (fused —
-  stand back), GRAB (fling bodies with the mouse), ERASE.
-- **Materials:** WOOD (light, grippy), STEEL (heavy, slick, bouncy-ish),
-  RUBBER (super-grip, very bouncy), ICE (nearly frictionless). The same
-  beam behaves completely differently in each.
-- **Controls:** SPACE or the PLAY button runs the simulation, G flips
-  gravity, SLOW-MO stretches time, B drops a bomb at the cursor, C spawns
-  a motorised car, R resets the scene.
-- Score for deliveries (+1000), smashes (+100 a crate) and every BOOM (+25).
+## Challenges
+
+- **Topple the Tower** — knock the gold star crate into the GOAL pad
+- **Bridge Run** — bridge the pit and drive the car across
+- **Pyramid Smash** — knock 10 crates 78px+ from home
+- **Free Yard** — no rules, just build and break
 
 ## Layout
 
-- `game/index.html` + `game/style.css` — the page.
-- `game/src/physics.js` — the rigid-body engine.
-- `game/src/bodies.js` — body factories and geometry helpers.
-- `game/src/materials.js` — the four build materials.
-- `game/src/scenes.js` — the three challenges and the free yard.
-- `game/src/render.js` — canvas renderer: textured bodies, particles.
-- `game/src/hud.js` — toolbar, top bar, title screen, banners.
-- `game/src/input.js` — mouse/keyboard routing and UI hit-testing.
-- `game/src/audio.js` — synthesized sound effects.
-- `game/src/shots.js` — staged scenes for the screenshots.
-- `main.ts` — hands the game in (copies `game/` and `screenshots/`, writes
-  the dossier). Serve locally with `node serve.ts`.
+- `game/` — the game itself (`index.html`, `style.css`, `src/*.js`)
+- `screenshots/` — four renders of the game: title, build, collapse, delivered
+- `main.ts` — hand-in entrypoint: copies `game/` + `screenshots/` to the output dir and writes `dossier.json` via `vendor/makefun-game.ts`
+- `serve.ts` — tiny static server for local play-testing
+- `shots.json` — which `?shot=` staging each screenshot uses

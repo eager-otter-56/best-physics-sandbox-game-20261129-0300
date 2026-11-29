@@ -1,78 +1,116 @@
-// shots.js — staged scenes for the maker's screenshots (?shot=<name>).
-// Each shot loads a real scene, steps the real physics a fixed number of
-// frames and poses the game exactly as a player could: a title over a
-// built yard, a bridge mid-build, a tower mid-collapse, a star delivered.
+// setupShot: stages one of the four screenshots. Each shot builds its scene
+// fresh, settles the physics, then freezes the frame — the screenshot is a
+// single render of that frozen state, so what you see is what was staged.
+//
+// V2 staging (the v1 shots read as sparse and static):
+//   - collapse: ~44 steps after the blast, so the tower is genuinely
+//     mid-topple — planks tilted, blocks airborne, debris scattered.
+//   - build: a COMPLETED deck (beams resting on cliffs + pier, pinned ends)
+//     with the car ON the deck mid-crossing, plus an active drag ghost.
+//   - title: a compact title overlay so the yard stays visible behind it.
+//   - delivered: the win banner is a top strip, not a centre panel.
+import { makeBox, makeCircle } from './bodies.js';
+import { buildCar, GROUND_Y } from './scenes.js';
+import { materialById } from './materials.js';
 
-import { makeBox } from "./bodies.js";
-import { buildCar, GROUND_Y } from "./scenes.js";
-import { spawnExplosion, spawnConfetti, spawnDust, updateParticles } from "./render.js";
+const STEP = 1 / 60;
 
-function settle(world, frames) {
-  for (let i = 0; i < frames; i++) world.step(1 / 60);
+function settle(game, steps) {
+  for (let i = 0; i < steps; i++) game.world.step(STEP);
+}
+
+function shotTitle(game) {
+  game.loadScene('tower');
+  // Dressing at the right: a car parked by the goal, a ramp beam and a ball.
+  buildCar(game.world, 920, 608);
+  game.world.addBody(makeBox(800, 614, 150, 20, 'wood', { angle: -0.32 }));
+  game.world.addBody(makeCircle(1080, 624, 24, 'rubber'));
+  game.mode = 'title';
+  game.running = false;
+}
+
+function shotBuild(game) {
+  game.loadScene('bridge');
+  const world = game.world;
+  // The loose block sits where the deck goes: slide it left along the
+  // cliff so the deck beams rest cleanly.
+  if (game.scene.block) {
+    game.scene.block.x = 430;
+    game.scene.block.y = 602;
+    game.scene.block.homeX = 430;
+    game.scene.block.homeY = 602;
+  }
+  // Pier under the gap, top flush with the cliff tops (y=624) so the deck
+  // beams rest on it exactly, with no overlap to shove them around.
+  world.addBody(makeBox(640, 668, 64, 88, 'stone', { static: true }));
+  // Completed deck, two layers: a long beam spanning the whole gap on both
+  // cliff edges plus the pier, and a shorter beam layered on top of it.
+  // (Two beams at the same height with overlapping spans interpenetrate and
+  // shove each other apart — a layered deck rests cleanly instead.)
+  const beam1 = world.addBody(makeBox(740, 614, 440, 20, 'wood'));
+  const beam2 = world.addBody(makeBox(740, 594, 280, 20, 'wood'));
+  // Pinned ends, visible as gold dots.
+  world.addPin(beam1, -180, 0, null, 560, 614);
+  world.addPin(beam2, 120, 0, null, 860, 594);
+  // The car ON the deck, mid-crossing.
+  buildCar(world, 740, 544);
+  settle(game, 40);
+  // Active placement: a beam drag-ghost above the deck.
+  game.dragGhost = {
+    x: 760, y: 470, angle: -0.18, w: 280, h: 20,
+    mat: materialById('wood'),
+  };
+  game.score = 350;
+  game.mode = 'play';
+  game.running = true;
+}
+
+function shotCollapse(game) {
+  game.loadScene('tower');
+  settle(game, 45);
+  game.world.blast(395, 622, 260, 640, game.rng);
+  game.spawnExplosion(395, 622, 260);
+  game.addFloater(330, 300, 'TIMBER!', '#ffd23e', 34);
+  game.addFloater(430, 560, 'BOOM +25', '#ff9d5d', 26);
+  game.score = 1275;
+  // Let the blast play out: the tower must read as mid-collapse, not intact.
+  settle(game, 44);
+  game.mode = 'play';
+  game.running = true;
+}
+
+function shotDelivered(game) {
+  game.loadScene('tower');
+  settle(game, 45);
+  // Teleport the star crate into the goal pad and let it settle there.
+  const star = game.scene.star;
+  star.x = 1105;
+  star.y = GROUND_Y - 22;
+  star.vx = 0; star.vy = 0; star.va = 0; star.angle = 0;
+  game.world.wake(star);
+  settle(game, 30);
+  game.won = true;
+  game.winText = 'STAR DELIVERED!';
+  game.score = 2475;
+  game.bannerUntil = game.time + 9999;
+  game.spawnConfetti();
+  // The shot freezes the frame, so let the confetti fall into view first:
+  // advance each piece 1.2–2.2s down the screen while it is still alive.
+  for (const p of game.particles) {
+    const t = 1.2 + game.rng() * 1.0;
+    p.x += p.vx * t;
+    p.y += p.vy * t;
+    p.rot += 6 * t;
+    p.life -= t;
+  }
+  game.mode = 'play';
+  game.running = true;
 }
 
 export function setupShot(game, name) {
-  const state = game.state;
-  const world = game.world;
-  state.mode = "play";
-  state.banner = null;
-
-  if (name === "title") {
-    game.loadScene("tower");
-    state.mode = "title";
-    // Dress the yard behind the title: a car and a ramp on the right.
-    buildCar(world, 905, GROUND_Y - 40);
-    world.addBody(makeBox(760, GROUND_Y - 60, 170, 16, "wood", { angle: -0.32 }));
-    world.addBody(makeBox(716, GROUND_Y - 21, 44, 42, "steel"));
-    settle(world, 40);
-    state.score = 0;
-  } else if (name === "build") {
-    game.loadScene("bridge");
-    state.tool = "beam";
-    state.material = "wood";
-    // A bridge a player built: two long beams resting on the cliffs and
-    // on a wooden pier standing in the pit, one end pinned down.
-    // (Resting contact holds a bridge — a chain of hinges only sags.)
-    world.addBody(makeBox(640, 660, 64, 88, "wood"));
-    const beam1 = world.addBody(makeBox(610, 614, 280, 18, "wood"));
-    world.addBody(makeBox(815, 612, 310, 18, "wood", { angle: -0.01 }));
-    world.addPin(beam1, null, 500, 614);
-    // The beam the player is dragging right now, ghost and all.
-    state.drag = {
-      tool: "beam", startX: 640, startY: 556,
-      ghost: { shape: "box", x: 735, y: 548, w: 200, h: 16, angle: -0.06 },
-      aimX: 838, aimY: 536,
-    };
-    state.mouseX = 838; state.mouseY = 536;
-    settle(world, 75);
-    state.drag.ghost = { shape: "box", x: 735, y: 548, w: 200, h: 16, angle: -0.06 };
-    state.score = 350;
-  } else if (name === "collapse") {
-    game.loadScene("tower");
-    settle(world, 45);
-    // A bomb has just gone off at the tower's feet.
-    world.blast(395, 622, 260, 640);
-    spawnExplosion(state.particles, 395, 610);
-    settle(world, 16);
-    spawnDust(state.particles, 330, 640, 16, 1.4);
-    updateParticles(state.particles, 0.03);
-    state.running = true;
-    state.score = 1275;
-    game.addFloater(430, 420, "BOOM +25", "#ffd94d");
-    game.addFloater(300, 300, "TIMBER!", "#ffffff");
-  } else if (name === "delivered") {
-    game.loadScene("tower");
-    settle(world, 40);
-    // The star crate, delivered: resting in the goal pad after the fall.
-    const star = state.challenge.star;
-    star.x = 1104; star.y = GROUND_Y - 24; star.vx = 0; star.vy = 0; star.angle = 0.06;
-    settle(world, 30);
-    star.x = 1104; star.y = GROUND_Y - 23;
-    state.won = true;
-    state.score = 2475;
-    state.running = true;
-    spawnConfetti(state.particles, 1105, 430);
-    updateParticles(state.particles, 0.25);
-    game.showBanner("★ STAR DELIVERED! ★", "+1000 — the crate is home. The yard goes wild!", "#57d977", 9999);
-  }
+  if (name === 'title') return shotTitle(game);
+  if (name === 'build') return shotBuild(game);
+  if (name === 'collapse') return shotCollapse(game);
+  if (name === 'delivered') return shotDelivered(game);
+  return shotTitle(game);
 }

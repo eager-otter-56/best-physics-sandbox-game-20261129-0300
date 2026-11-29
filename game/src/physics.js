@@ -1,35 +1,34 @@
-// physics.js — the Crashworks rigid-body engine, written from scratch.
-// Semi-implicit Euler integration with substeps, SAT box collision,
-// circle tests, an iterative impulse solver with friction and restitution,
-// pin joints, spring links, sleeping bodies and radial blast impulses.
-// Stability notes, learned the hard way: penetration is removed inside
-// the velocity solve as a Baumgarte bias (a separate positional pass
-// walks stacks apart), friction is clamped by the normal impulse the
-// contact has accumulated this substep, and a pin moves each body by a
-// fraction of the gap vector — never by the gap times the distance.
+// PhysicsWorld: a small custom rigid-body engine. Boxes and circles only,
+// sequential-impulse solver with Baumgarte bias, Coulomb friction clamped
+// by the accumulated normal impulse, and sleep. No positional-correction
+// passes: they walk stacks apart, so penetration is fought with velocity
+// bias alone (see the bias rule in solveContacts).
+import { boxCorners, localToWorld, bodySpeed } from './bodies.js';
 
-import { boxCorners, localToWorld } from "./bodies.js";
+const SUBSTEPS = 4;
+const ITERATIONS = 10;
+const GRAVITY = 1500;
+const MAX_SPEED = 1500;
+const MAX_SPIN = 14;
+const SLEEP_SPEED = 16;
+const SLEEP_SPIN = 0.3;
+const SLEEP_TIME = 0.35;
+const WAKE_SPEED = 110;
 
-export const GRAVITY = 1500; // px / s^2
+function cross2(ax, ay, bx, by) { return ax * by - ay * bx; }
 
 export class PhysicsWorld {
   constructor() {
     this.bodies = [];
-    this.pins = [];    // {a, b|null, ax, ay, bx, by, wx, wy} local anchors; b null = world
-    this.springs = []; // {a, b, ax, ay, bx, by, rest, stiff}
-    this.gravityScale = 1;
+    this.pins = [];     // {a, b, ax, ay, bx, by} — anchors local to a/b, or world coords when the body is null
+    this.springs = [];  // {a, b, ax, ay, bx, by, rest, k, damping}
+    this.motors = [];   // {body, target}
+    this.gravity = GRAVITY;
     this.time = 0;
-    this.h = 1 / 240;
-    this.onImpact = null; // (strength, x, y) => void, for sound + dust
-    this.motors = [];  // {body, targetVa, torque}
+    this.contacts = [];
   }
 
-  addBody(body) {
-    body.bornAt = this.time;
-    this.bodies.push(body);
-    return body;
-  }
-
+  addBody(body) { this.bodies.push(body); return body; }
   removeBody(body) {
     this.bodies = this.bodies.filter((b) => b !== body);
     this.pins = this.pins.filter((p) => p.a !== body && p.b !== body);
@@ -37,348 +36,367 @@ export class PhysicsWorld {
     this.motors = this.motors.filter((m) => m.body !== body);
   }
 
-  clearDynamics() {
-    this.bodies = this.bodies.filter((b) => b.isStatic);
-    this.pins = [];
-    this.springs = [];
-    this.motors = [];
-  }
-
-  addPin(a, b, worldX, worldY) {
-    const la = worldAnchorLocal(a, worldX, worldY);
-    const pin = { a, b: b || null, ax: la.x, ay: la.y, bx: 0, by: 0, wx: worldX, wy: worldY };
-    if (b) {
-      const lb = worldAnchorLocal(b, worldX, worldY);
-      pin.bx = lb.x; pin.by = lb.y;
-    }
+  addPin(a, ax, ay, b, bx, by) {
+    const pin = { a, ax, ay, b, bx, by };
     this.pins.push(pin);
-    wake(a); if (b) wake(b);
     return pin;
   }
-
-  addSpring(a, b, rest, stiff) {
-    const la = worldAnchorLocal(a, a.x, a.y);
-    const lb = worldAnchorLocal(b, b.x, b.y);
-    const spring = { a, b, ax: la.x, ay: la.y, bx: lb.x, by: lb.y, rest, stiff };
+  addSpring(a, ax, ay, b, bx, by, rest, k, damping) {
+    const spring = { a, ax, ay, b, bx, by, rest, k, damping: damping || 0 };
     this.springs.push(spring);
-    wake(a); wake(b);
     return spring;
   }
+  addMotor(body, target) {
+    const motor = { body, target };
+    this.motors.push(motor);
+    return motor;
+  }
 
-  blast(x, y, radius, power) {
-    for (const b of this.bodies) {
-      if (b.isStatic) continue;
-      const dx = b.x - x, dy = b.y - y;
-      const dist = Math.max(24, Math.hypot(dx, dy));
-      if (dist > radius) continue;
-      const fall = 1 - dist / radius;
-      const imp = power * fall;
-      wake(b);
-      b.vx += (dx / dist) * imp;
-      b.vy += (dy / dist) * imp - imp * 0.35;
-      b.va += (Math.random() - 0.5) * 9 * fall;
+  wake(body) {
+    if (!body || body.static) return;
+    body.sleeping = false;
+    body.sleepTimer = 0;
+  }
+
+  // Radial explosion: impulse falls off with distance, biased upward, with a
+  // random spin. Wakes everything it touches. rng defaults to Math.random;
+  // pass a seeded function for deterministic staged shots.
+  blast(x, y, radius, power, rng) {
+    const rand = rng || Math.random;
+    for (const body of this.bodies) {
+      if (body.static) continue;
+      const dx = body.x - x, dy = body.y - y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > radius + 40) continue;
+      const falloff = Math.max(0, 1 - dist / radius);
+      const inv = dist > 0.001 ? 1 / dist : 0;
+      const nx = dx * inv, ny = dy * inv;
+      const mag = power * (0.35 + 0.65 * falloff);
+      this.wake(body);
+      body.vx += nx * mag * body.invMass * 10;
+      body.vy += (ny * mag - 0.45 * mag) * body.invMass * 10;
+      body.va += (rand() - 0.5) * 9 * falloff;
     }
   }
 
   step(dt) {
-    const sub = 4;
-    const h = Math.min(dt, 1 / 30) / sub;
-    for (let i = 0; i < sub; i++) this.substep(h);
+    const h = dt / SUBSTEPS;
+    for (let s = 0; s < SUBSTEPS; s++) {
+      this.substep(h);
+    }
     this.time += dt;
   }
 
   substep(h) {
-    this.h = h;
-    const g = GRAVITY * this.gravityScale;
-    // Integrate forces.
-    for (const b of this.bodies) {
-      if (b.isStatic || b.sleeping) continue;
-      b.vy += g * h;
-      b.vx *= 0.999; b.vy *= 0.999; b.va *= 0.995;
+    // Forces: gravity, springs, motors.
+    for (const body of this.bodies) {
+      if (body.static || body.sleeping) continue;
+      body.vy += this.gravity * h;
     }
-    // Springs pull as forces on their anchor points.
-    for (const s of this.springs) {
-      const pa = localToWorld(s.a, s.ax, s.ay);
-      const pb = localToWorld(s.b, s.bx, s.by);
-      const dx = pb.x - pa.x, dy = pb.y - pa.y;
-      const dist = Math.max(1, Math.hypot(dx, dy));
-      const stretch = dist - s.rest;
-      const f = stretch * s.stiff;
-      const nx = dx / dist, ny = dy / dist;
-      applyForceAtPoint(s.a, nx * f * h, ny * f * h, pa);
-      applyForceAtPoint(s.b, -nx * f * h, -ny * f * h, pb);
-    }
-    // Motors spin their wheels toward a target angular velocity.
-    for (const m of this.motors) {
-      const b = m.body;
-      if (b.isStatic || b.sleeping) continue;
-      const diff = m.targetVa - b.va;
-      b.va += Math.max(-m.torque * h, Math.min(m.torque * h, diff));
-    }
-    // Integrate positions, with a speed cap so nothing can tunnel.
-    for (const b of this.bodies) {
-      if (b.isStatic || b.sleeping) continue;
-      const sp = Math.hypot(b.vx, b.vy);
-      if (sp > 1500) { b.vx = (b.vx / sp) * 1500; b.vy = (b.vy / sp) * 1500; }
-      b.va = Math.max(-14, Math.min(14, b.va));
-      b.x += b.vx * h; b.y += b.vy * h; b.angle += b.va * h;
-    }
-    // Solve contacts and pins iteratively.
-    const contacts = collectContacts(this.bodies);
-    // A hard impact wakes a sleeping body; gentle resting contact does not.
-    for (const c of contacts) {
-      const sleeper = c.a.sleeping ? c.a : (c.b.sleeping ? c.b : null);
-      if (sleeper) {
-        const other = sleeper === c.a ? c.b : c.a;
-        if (Math.hypot(other.vx, other.vy) > 110) wake(sleeper);
+    for (const spring of this.springs) this.applySpring(spring, h);
+    for (const motor of this.motors) this.applyMotor(motor, h);
+
+    // Integrate.
+    for (const body of this.bodies) {
+      if (body.static || body.sleeping) continue;
+      const sp = bodySpeed(body);
+      if (sp > MAX_SPEED) {
+        body.vx *= MAX_SPEED / sp;
+        body.vy *= MAX_SPEED / sp;
       }
+      if (body.va > MAX_SPIN) body.va = MAX_SPIN;
+      if (body.va < -MAX_SPIN) body.va = -MAX_SPIN;
+      body.x += body.vx * h;
+      body.y += body.vy * h;
+      body.angle += body.va * h;
     }
-    for (let iter = 0; iter < 10; iter++) {
-      for (const c of contacts) solveContact(c, this);
-      for (const p of this.pins) solvePin(p);
-    }
-    // Sleep bookkeeping.
-    for (const b of this.bodies) {
-      if (b.isStatic) continue;
-      const slow = Math.abs(b.vx) < 16 && Math.abs(b.vy) < 16 && Math.abs(b.va) < 0.3;
-      if (slow) {
-        b.sleepTime += h;
-        if (b.sleepTime > 0.35) { b.sleeping = true; b.vx = 0; b.vy = 0; b.va = 0; }
+
+    // Contacts, then the impulse solver, then pins.
+    this.contacts = this.findContacts();
+    this.solveContacts();
+    this.solvePins();
+
+    // Sleep: slow and still for a while, and nothing is shoving it.
+    for (const body of this.bodies) {
+      if (body.static || body.sleeping) continue;
+      if (bodySpeed(body) < SLEEP_SPEED && Math.abs(body.va) < SLEEP_SPIN) {
+        body.sleepTimer += h;
+        if (body.sleepTimer >= SLEEP_TIME) {
+          body.sleeping = true;
+          body.vx = 0; body.vy = 0; body.va = 0;
+        }
       } else {
-        b.sleepTime = 0;
+        body.sleepTimer = 0;
       }
-      if (b.hitFlash > 0) b.hitFlash = Math.max(0, b.hitFlash - h * 3);
     }
   }
-}
 
-export function wake(b) {
-  b.sleeping = false;
-  b.sleepTime = 0;
-}
-
-function worldAnchorLocal(body, wx, wy) {
-  const c = Math.cos(body.angle), s = Math.sin(body.angle);
-  const dx = wx - body.x, dy = wy - body.y;
-  return { x: dx * c + dy * s, y: -dx * s + dy * c };
-}
-
-function applyForceAtPoint(b, fx, fy, at) {
-  if (b.isStatic || b.sleeping) return;
-  b.vx += fx * b.invMass;
-  b.vy += fy * b.invMass;
-  const rx = at.x - b.x, ry = at.y - b.y;
-  b.va += (rx * fy - ry * fx) * b.invInertia;
-}
-
-function velocityAt(b, px, py) {
-  const rx = px - b.x, ry = py - b.y;
-  return { x: b.vx - b.va * ry, y: b.vy + b.va * rx };
-}
-
-function applyImpulse(b, jx, jy, px, py) {
-  if (b.isStatic || b.sleeping) return;
-  b.vx += jx * b.invMass;
-  b.vy += jy * b.invMass;
-  const rx = px - b.x, ry = py - b.y;
-  b.va += (rx * jy - ry * jx) * b.invInertia;
-}
-
-// ---------- collision detection ----------
-
-function collectContacts(bodies) {
-  const out = [];
-  for (let i = 0; i < bodies.length; i++) {
-    for (let j = i + 1; j < bodies.length; j++) {
-      const a = bodies[i], b = bodies[j];
-      if (a.isStatic && b.isStatic) continue;
-      if (a.sleeping && b.sleeping) continue;
-      if (a.sleeping && b.isStatic) continue;
-      if (b.sleeping && a.isStatic) continue;
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const reach = broadRadius(a) + broadRadius(b);
-      if (dx * dx + dy * dy > reach * reach) continue;
-      const found = collidePair(a, b);
-      for (const c of found) out.push(c);
+  applySpring(spring, h) {
+    const pa = spring.a ? localToWorld(spring.a, spring.ax, spring.ay) : { x: spring.ax, y: spring.ay };
+    const pb = spring.b ? localToWorld(spring.b, spring.bx, spring.by) : { x: spring.bx, y: spring.by };
+    const dx = pb.x - pa.x, dy = pb.y - pa.y;
+    const len = Math.hypot(dx, dy) || 0.0001;
+    const nx = dx / len, ny = dy / len;
+    const stretch = len - spring.rest;
+    let f = -spring.k * stretch;
+    // Damping along the line: relative velocity of the two anchor points.
+    const va = spring.a ? { x: spring.a.vx - spring.a.va * (pa.y - spring.a.y), y: spring.a.vy + spring.a.va * (pa.x - spring.a.x) } : { x: 0, y: 0 };
+    const vb = spring.b ? { x: spring.b.vx - spring.b.va * (pb.y - spring.b.y), y: spring.b.vy + spring.b.va * (pb.x - spring.b.x) } : { x: 0, y: 0 };
+    const rel = (vb.x - va.x) * nx + (vb.y - va.y) * ny;
+    f -= spring.damping * rel;
+    const ix = nx * f * h, iy = ny * f * h;
+    if (spring.a && !spring.a.static && !spring.a.sleeping) {
+      spring.a.vx -= ix * spring.a.invMass;
+      spring.a.vy -= iy * spring.a.invMass;
+    }
+    if (spring.b && !spring.b.static && !spring.b.sleeping) {
+      spring.b.vx += ix * spring.b.invMass;
+      spring.b.vy += iy * spring.b.invMass;
     }
   }
-  return out;
-}
 
-function broadRadius(b) {
-  return b.shape === "circle" ? b.r : Math.hypot(b.w, b.h) / 2;
-}
-
-function collidePair(a, b) {
-  if (a.shape === "circle" && b.shape === "circle") return circleCircle(a, b);
-  if (a.shape === "circle" && b.shape === "box") return circleBox(a, b, true);
-  if (a.shape === "box" && b.shape === "circle") return circleBox(b, a, false);
-  return boxBox(a, b);
-}
-
-function circleCircle(a, b) {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  const dist = Math.hypot(dx, dy);
-  const pen = a.r + b.r - dist;
-  if (pen <= 0 || dist === 0) return [];
-  const nx = dx / dist, ny = dy / dist;
-  return [{ a, b, nx, ny, pen, px: a.x + nx * a.r, py: a.y + ny * a.r }];
-}
-
-function circleBox(circle, box, circleIsA) {
-  const corners = boxCorners(box);
-  let best = null;
-  for (let i = 0; i < 4; i++) {
-    const p1 = corners[i], p2 = corners[(i + 1) % 4];
-    const ex = p2.x - p1.x, ey = p2.y - p1.y;
-    const len2 = ex * ex + ey * ey;
-    let t = ((circle.x - p1.x) * ex + (circle.y - p1.y) * ey) / len2;
-    t = Math.max(0, Math.min(1, t));
-    const qx = p1.x + ex * t, qy = p1.y + ey * t;
-    const d2 = (circle.x - qx) ** 2 + (circle.y - qy) ** 2;
-    if (!best || d2 < best.d2) best = { qx, qy, d2 };
+  applyMotor(motor, h) {
+    const body = motor.body;
+    if (!body || body.static || body.sleeping) return;
+    const diff = motor.target - body.va;
+    const step = Math.max(-6 * h * 60, Math.min(6 * h * 60, diff));
+    body.va += step;
   }
-  const inside = pointInBoxWorld(box, circle.x, circle.y);
-  const dist = Math.sqrt(best.d2);
-  if (!inside && dist >= circle.r) return [];
-  let nx, ny, pen, px, py;
-  if (inside) {
-    const local = worldAnchorLocal(box, circle.x, circle.y);
-    const pxOut = box.w / 2 - Math.abs(local.x);
-    const pyOut = box.h / 2 - Math.abs(local.y);
-    let lnx = 0, lny = 0;
-    if (pxOut < pyOut) { lnx = Math.sign(local.x) || 1; pen = pxOut + circle.r; }
-    else { lny = Math.sign(local.y) || 1; pen = pyOut + circle.r; }
-    const c = Math.cos(box.angle), s = Math.sin(box.angle);
-    nx = lnx * c - lny * s; ny = lnx * s + lny * c;
-    px = circle.x; py = circle.y;
-  } else {
-    if (dist === 0) return [];
-    nx = (circle.x - best.qx) / dist; ny = (circle.y - best.qy) / dist;
-    pen = circle.r - dist;
-    px = best.qx; py = best.qy;
+
+  // Pins pull the two anchor points together: a fraction (0.55) of the delta,
+  // split by inverse mass. Never scale the correction by the distance itself:
+  // that squares the gap and explodes to NaN.
+  solvePins() {
+    for (const pin of this.pins) {
+      const pa = pin.a ? localToWorld(pin.a, pin.ax, pin.ay) : { x: pin.ax, y: pin.ay };
+      const pb = pin.b ? localToWorld(pin.b, pin.bx, pin.by) : { x: pin.bx, y: pin.by };
+      const dx = pb.x - pa.x, dy = pb.y - pa.y;
+      const invA = pin.a ? pin.a.invMass : 0;
+      const invB = pin.b ? pin.b.invMass : 0;
+      const sum = invA + invB;
+      if (sum <= 0) continue;
+      const f = 0.55;
+      if (pin.a && !pin.a.static) {
+        pin.a.x += dx * f * (invA / sum);
+        pin.a.y += dy * f * (invA / sum);
+      }
+      if (pin.b && !pin.b.static) {
+        pin.b.x -= dx * f * (invB / sum);
+        pin.b.y -= dy * f * (invB / sum);
+      }
+    }
   }
-  // Normal must point from a to b in the returned contact.
-  if (circleIsA) return [{ a: circle, b: box, nx: -nx, ny: -ny, pen, px, py }];
-  return [{ a: box, b: circle, nx, ny, pen, px, py }];
-}
 
-function pointInBoxWorld(box, wx, wy) {
-  const p = worldAnchorLocal(box, wx, wy);
-  return Math.abs(p.x) <= box.w / 2 && Math.abs(p.y) <= box.h / 2;
-}
+  // -- collision detection ---------------------------------------------------
 
-function boxBox(a, b) {
-  const axes = [];
-  for (const body of [a, b]) {
+  findContacts() {
+    const contacts = [];
+    const list = this.bodies;
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i], b = list[j];
+        if (a.static && b.static) continue;
+        const found = this.collide(a, b);
+        for (const c of found) {
+          // A fast awake body wakes a sleeper it touches.
+          if (a.sleeping && !b.sleeping && bodySpeed(b) > WAKE_SPEED) this.wake(a);
+          if (b.sleeping && !a.sleeping && bodySpeed(a) > WAKE_SPEED) this.wake(b);
+          contacts.push(c);
+        }
+      }
+    }
+    return contacts;
+  }
+
+  collide(a, b) {
+    if (a.shape === 'circle' && b.shape === 'circle') return this.circleCircle(a, b);
+    if (a.shape === 'circle' && b.shape === 'box') return this.circleBox(b, a, true);
+    if (a.shape === 'box' && b.shape === 'circle') return this.circleBox(a, b, false);
+    return this.boxBox(a, b);
+  }
+
+  circleCircle(a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy);
+    const min = a.r + b.r;
+    if (dist >= min || dist === 0) return [];
+    const nx = dx / dist, ny = dy / dist;
+    return [{
+      a, b,
+      px: a.x + nx * a.r, py: a.y + ny * a.r,
+      nx, ny, pen: min - dist, accN: 0, accT: 0,
+    }];
+  }
+
+  // Box `box` vs circle `circ`. When swapped is true the caller passed the
+  // circle as `a`, so the returned contact keeps a/b in caller order.
+  circleBox(box, circ, swapped) {
+    const local = { x: 0, y: 0 };
+    const c = Math.cos(-box.angle), s = Math.sin(-box.angle);
+    const dx = circ.x - box.x, dy = circ.y - box.y;
+    local.x = dx * c - dy * s;
+    local.y = dx * s + dy * c;
+    const hw = box.w / 2, hh = box.h / 2;
+    const cx = Math.max(-hw, Math.min(hw, local.x));
+    const cy = Math.max(-hh, Math.min(hh, local.y));
+    let nx, ny, pen, px, py;
+    if (cx === local.x && cy === local.y) {
+      // Circle centre is inside the box: push out along the shallowest axis.
+      const ox = hw - Math.abs(local.x), oy = hh - Math.abs(local.y);
+      if (ox < oy) {
+        nx = local.x >= 0 ? 1 : -1; ny = 0; pen = ox + circ.r;
+      } else {
+        nx = 0; ny = local.y >= 0 ? 1 : -1; pen = oy + circ.r;
+      }
+      px = circ.x; py = circ.y;
+    } else {
+      const ddx = local.x - cx, ddy = local.y - cy;
+      const dist = Math.hypot(ddx, ddy);
+      if (dist >= circ.r) return [];
+      nx = ddx / dist; ny = ddy / dist; pen = circ.r - dist;
+      const wc = Math.cos(box.angle), ws = Math.sin(box.angle);
+      px = box.x + cx * wc - cy * ws;
+      py = box.y + cx * ws + cy * wc;
+    }
+    // Rotate the normal into world space and orient it from a to b.
+    const wc = Math.cos(box.angle), ws = Math.sin(box.angle);
+    let wnx = nx * wc - ny * ws, wny = nx * ws + ny * wc;
+    if (swapped) { wnx = -wnx; wny = -wny; }
+    const first = swapped ? circ : box;
+    const second = swapped ? box : circ;
+    return [{
+      a: first, b: second, px, py,
+      nx: wnx, ny: wny, pen, accN: 0, accT: 0,
+    }];
+  }
+
+  boxBox(a, b) {
+    const axes = [];
+    for (const body of [a, b]) {
+      const c = Math.cos(body.angle), s = Math.sin(body.angle);
+      axes.push({ x: c, y: s });
+      axes.push({ x: -s, y: c });
+    }
+    let minPen = Infinity;
+    let minAxis = null;
+    for (const axis of axes) {
+      const pa = this.project(a, axis);
+      const pb = this.project(b, axis);
+      const overlap = Math.min(pa.max, pb.max) - Math.max(pa.min, pb.min);
+      if (overlap <= 0) return [];
+      if (overlap < minPen) { minPen = overlap; minAxis = axis; }
+    }
+    // Normal points from a toward b.
+    let nx = minAxis.x, ny = minAxis.y;
+    if ((b.x - a.x) * nx + (b.y - a.y) * ny < 0) { nx = -nx; ny = -ny; }
+    // Contact points: corners of one box inside the other, deepest two.
+    const pts = [];
+    for (const corner of boxCorners(a)) {
+      if (this.pointInBox(b, corner)) pts.push({ ...corner, depth: this.cornerDepth(b, corner, nx, ny) });
+    }
+    for (const corner of boxCorners(b)) {
+      if (this.pointInBox(a, corner)) pts.push({ ...corner, depth: this.cornerDepth(a, corner, nx, ny) });
+    }
+    if (pts.length === 0) {
+      // Fallback: midpoint of the two centres, pushed along the normal.
+      pts.push({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, depth: minPen });
+    }
+    pts.sort((p, q) => q.depth - p.depth);
+    return pts.slice(0, 2).map((p) => ({
+      a, b, px: p.x, py: p.y, nx, ny, pen: minPen, accN: 0, accT: 0,
+    }));
+  }
+
+  project(body, axis) {
     const c = Math.cos(body.angle), s = Math.sin(body.angle);
-    axes.push({ x: c, y: s });
-    axes.push({ x: -s, y: c });
+    const ex = Math.abs(axis.x * c + axis.y * s) * (body.w / 2)
+      + Math.abs(-axis.x * s + axis.y * c) * (body.h / 2);
+    const centre = body.x * axis.x + body.y * axis.y;
+    return { min: centre - ex, max: centre + ex };
   }
-  let minPen = Infinity, minAxis = null;
-  const ca = boxCorners(a), cb = boxCorners(b);
-  for (const axis of axes) {
-    const [aMin, aMax] = project(ca, axis);
-    const [bMin, bMax] = project(cb, axis);
-    const overlap = Math.min(aMax, bMax) - Math.max(aMin, bMin);
-    if (overlap <= 0) return [];
-    if (overlap < minPen) { minPen = overlap; minAxis = axis; }
-  }
-  let nx = minAxis.x, ny = minAxis.y;
-  if ((b.x - a.x) * nx + (b.y - a.y) * ny < 0) { nx = -nx; ny = -ny; }
-  // Contact points: corners of each box inside the other, deepest first.
-  const pts = [];
-  for (const p of ca) if (pointInBoxWorld(b, p.x, p.y)) pts.push(p);
-  for (const p of cb) if (pointInBoxWorld(a, p.x, p.y)) pts.push(p);
-  if (pts.length === 0) {
-    pts.push({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
-  }
-  pts.sort((p, q) => ((q.x - a.x) * nx + (q.y - a.y) * ny) - ((p.x - a.x) * nx + (p.y - a.y) * ny));
-  const chosen = pts.slice(0, 2);
-  return chosen.map((p) => ({ a, b, nx, ny, pen: minPen, px: p.x, py: p.y }));
-}
 
-function project(corners, axis) {
-  let min = Infinity, max = -Infinity;
-  for (const p of corners) {
-    const d = p.x * axis.x + p.y * axis.y;
-    if (d < min) min = d;
-    if (d > max) max = d;
+  pointInBox(box, p) {
+    const local = { x: 0, y: 0 };
+    const c = Math.cos(-box.angle), s = Math.sin(-box.angle);
+    const dx = p.x - box.x, dy = p.y - box.y;
+    local.x = dx * c - dy * s;
+    local.y = dx * s + dy * c;
+    return Math.abs(local.x) <= box.w / 2 + 0.5 && Math.abs(local.y) <= box.h / 2 + 0.5;
   }
-  return [min, max];
-}
 
-// ---------- collision solving ----------
+  cornerDepth(box, p, nx, ny) {
+    // How far the corner has sunk into the box along the contact normal.
+    const local = { x: 0, y: 0 };
+    const c = Math.cos(-box.angle), s = Math.sin(-box.angle);
+    const dx = p.x - box.x, dy = p.y - box.y;
+    local.x = dx * c - dy * s;
+    local.y = dx * s + dy * c;
+    const ox = box.w / 2 - Math.abs(local.x);
+    const oy = box.h / 2 - Math.abs(local.y);
+    const depth = Math.min(ox, oy);
+    return depth;
+  }
 
-function solveContact(c, world) {
-  const { a, b, nx, ny, px, py } = c;
-  const ra = { x: px - a.x, y: py - a.y };
-  const rb = { x: px - b.x, y: py - b.y };
-  const raCrossN = ra.x * ny - ra.y * nx;
-  const rbCrossN = rb.x * ny - rb.y * nx;
-  const massSum = a.invMass + b.invMass
-    + raCrossN * raCrossN * a.invInertia + rbCrossN * rbCrossN * b.invInertia;
-  if (massSum === 0) return;
-  const va = velocityAt(a, px, py);
-  const vb = velocityAt(b, px, py);
-  const velAlongNormal = (vb.x - va.x) * nx + (vb.y - va.y) * ny;
-  // Baumgarte bias: penetration becomes a target separation velocity, so
-  // stacks push themselves apart inside the velocity solve.
-  const biasVel = Math.min(130, Math.max(0, c.pen - 1.0) * 30);
-  let target = biasVel;
-  const rest = Math.max(a.material.restitution, b.material.restitution);
-  if (velAlongNormal < -60) target = Math.max(target, -rest * velAlongNormal);
-  if (velAlongNormal < target) {
-    const j = (target - velAlongNormal) / massSum;
-    applyImpulse(a, -j * nx, -j * ny, px, py);
-    applyImpulse(b, j * nx, j * ny, px, py);
-    c.accN = (c.accN || 0) + j;
-    if (velAlongNormal < -140 && world.onImpact) {
-      world.onImpact(Math.min(1, -velAlongNormal / 700), px, py);
-      a.hitFlash = 1; b.hitFlash = 1;
+  // -- impulse solver --------------------------------------------------------
+
+  applyImpulse(body, jx, jy, px, py) {
+    if (!body || body.static || body.sleeping) return;
+    body.vx += jx * body.invMass;
+    body.vy += jy * body.invMass;
+    const rx = px - body.x, ry = py - body.y;
+    body.va += body.invInertia * cross2(rx, ry, jx, jy);
+  }
+
+  solveContacts() {
+    for (let iter = 0; iter < ITERATIONS; iter++) {
+      for (const c of this.contacts) {
+        const { a, b } = c;
+        const mu = Math.sqrt(a.mat.friction * b.mat.friction);
+        const rest = Math.min(a.mat.restitution, b.mat.restitution);
+        const rax = c.px - a.x, ray = c.py - a.y;
+        const rbx = c.px - b.x, rby = c.py - b.y;
+
+        // Relative velocity at the contact point.
+        const vax = a.vx - a.va * ray, vay = a.vy + a.va * rax;
+        const vbx = b.vx - b.va * rby, vby = b.vy + b.va * rbx;
+        const rvx = vbx - vax, rvy = vby - vay;
+        const vn = rvx * c.nx + rvy * c.ny;
+
+        // Normal impulse with Baumgarte bias: fight penetration with a
+        // target separation velocity, capped so stacks stay calm.
+        const kn = a.invMass + b.invMass
+          + a.invInertia * cross2(rax, ray, c.nx, c.ny) ** 2
+          + b.invInertia * cross2(rbx, rby, c.nx, c.ny) ** 2;
+        if (kn <= 0) continue;
+        const bias = Math.max(0, Math.min(130, (c.pen - 1) * 30));
+        let lambda = -(vn - bias) / kn;
+        // A little bounce only when the impact is fast enough to notice.
+        if (vn < -120) lambda += (-vn * rest) / kn;
+        const oldAcc = c.accN;
+        c.accN = Math.max(0, oldAcc + lambda);
+        lambda = c.accN - oldAcc;
+        this.applyImpulse(a, -lambda * c.nx, -lambda * c.ny, c.px, c.py);
+        this.applyImpulse(b, lambda * c.nx, lambda * c.ny, c.px, c.py);
+
+        // Friction, clamped by the normal impulse accumulated so far.
+        const tx = -c.ny, ty = c.nx;
+        const vax2 = a.vx - a.va * ray, vay2 = a.vy + a.va * rax;
+        const vbx2 = b.vx - b.va * rby, vby2 = b.vy + b.va * rbx;
+        const vt = (vbx2 - vax2) * tx + (vby2 - vay2) * ty;
+        const kt = a.invMass + b.invMass
+          + a.invInertia * cross2(rax, ray, tx, ty) ** 2
+          + b.invInertia * cross2(rbx, rby, tx, ty) ** 2;
+        if (kt <= 0) continue;
+        let lambdaT = -vt / kt;
+        const maxF = mu * c.accN;
+        const oldAccT = c.accT;
+        c.accT = Math.max(-maxF, Math.min(maxF, oldAccT + lambdaT));
+        lambdaT = c.accT - oldAccT;
+        this.applyImpulse(a, -lambdaT * tx, -lambdaT * ty, c.px, c.py);
+        this.applyImpulse(b, lambdaT * tx, lambdaT * ty, c.px, c.py);
+      }
     }
   }
-  // Friction, clamped by the normal impulse this contact has accumulated
-  // during this substep's iterations — the Coulomb clamp that lets stacks
-  // actually grip instead of skating apart.
-  const va2 = velocityAt(a, px, py);
-  const vb2 = velocityAt(b, px, py);
-  const tx = -ny, ty = nx;
-  const velAlongTangent = (vb2.x - va2.x) * tx + (vb2.y - va2.y) * ty;
-  const raCrossT = ra.x * ty - ra.y * tx;
-  const rbCrossT = rb.x * ty - rb.y * tx;
-  const massSumT = a.invMass + b.invMass
-    + raCrossT * raCrossT * a.invInertia + rbCrossT * rbCrossT * b.invInertia;
-  if (massSumT === 0) return;
-  let jt = -velAlongTangent / massSumT;
-  const mu = Math.sqrt(a.material.friction * b.material.friction);
-  const clamp = Math.max(2, (c.accN || 0) * mu);
-  jt = Math.max(-clamp, Math.min(clamp, jt));
-  applyImpulse(a, -jt * tx, -jt * ty, px, py);
-  applyImpulse(b, jt * tx, jt * ty, px, py);
 }
 
-function solvePin(p) {
-  const pa = localToWorld(p.a, p.ax, p.ay);
-  const pb = p.b ? localToWorld(p.b, p.bx, p.by) : { x: p.wx, y: p.wy };
-  const dx = pb.x - pa.x, dy = pb.y - pa.y;
-  const dist = Math.hypot(dx, dy);
-  if (dist < 0.001) return;
-  // Positional pull keeps the anchors together: each body moves a fraction
-  // of the gap, split by inverse mass. A fraction of the delta vector —
-  // scaling by the distance again would square it and explode.
-  const invA = p.a.isStatic ? 0 : p.a.invMass;
-  const invB = p.b && !p.b.isStatic ? p.b.invMass : 0;
-  const total = invA + invB;
-  if (total === 0) return;
-  const corr = 0.55;
-  if (!p.a.isStatic) { p.a.x += dx * corr * (invA / total); p.a.y += dy * corr * (invA / total); }
-  if (p.b && !p.b.isStatic) { p.b.x -= dx * corr * (invB / total); p.b.y -= dy * corr * (invB / total); }
-  // Velocity pull removes drift apart.
-  const va = velocityAt(p.a, pa.x, pa.y);
-  const vb = p.b ? velocityAt(p.b, pb.x, pb.y) : { x: 0, y: 0 };
-  const rvx = vb.x - va.x, rvy = vb.y - va.y;
-  const jx = rvx * 0.18, jy = rvy * 0.18;
-  if (!p.a.isStatic) { p.a.vx += jx * 0.5; p.a.vy += jy * 0.5; }
-  if (p.b && !p.b.isStatic) { p.b.vx -= jx * 0.5; p.b.vy -= jy * 0.5; }
-}
+export { GRAVITY };

@@ -1,163 +1,155 @@
-// scenes.js — the Crashworks Yard scenes: three challenges plus a free
-// yard. Each scene builds a scene the player can wreck, rebuild and beat:
-// a tower to topple, a gap to bridge, a pyramid to smash.
-
-import { makeBox, makeCircle, makeStarCrate } from "./bodies.js";
+// Scenes: the four yards the game ships with. Every scene builds its bodies
+// into the world and returns its goal pad, challenge description and the
+// parts the HUD and the challenge checks need.
+import { makeBox, makeCircle, makeStarCrate } from './bodies.js';
+import { PhysicsWorld } from './physics.js';
 
 export const GROUND_Y = 648;
+export const WORLD_W = 1280;
+export const WORLD_H = 720;
 
-export const SCENE_LIST = [
-  { id: "tower", name: "TOPPLE THE TOWER" },
-  { id: "bridge", name: "BRIDGE RUN" },
-  { id: "smash", name: "PYRAMID SMASH" },
-  { id: "free", name: "FREE YARD" },
-];
-
-function addGround(world) {
-  const ground = makeBox(640, GROUND_Y + 24, 1280, 48, "stone", { isStatic: true, label: "GROUND" });
-  world.addBody(ground);
-  const leftWall = makeBox(108, 360, 16, 720, "steel", { isStatic: true, label: "WALL" });
-  world.addBody(leftWall);
-  const rightWall = makeBox(1272, 360, 16, 720, "steel", { isStatic: true, label: "WALL" });
-  world.addBody(rightWall);
-  return ground;
+function staticBox(world, x, y, w, h, material) {
+  return world.addBody(makeBox(x, y, w, h, material || 'stone', { static: true }));
 }
 
+// A little car: steel chassis, rubber cabin pinned on top, two rubber
+// wheels pinned at the corners. DRIVE spins the wheels with motors.
 export function buildCar(world, x, y) {
-  const chassis = makeBox(x, y, 118, 24, "steel", { isCarPart: true, label: "CAR" });
-  const cabin = makeBox(x, y - 24, 56, 24, "rubber", { isCarPart: true, label: "CAB" });
-  world.addBody(chassis);
-  world.addBody(cabin);
-  world.addPin(chassis, cabin, x, y - 12);
-  const wheelL = makeCircle(x - 40, y + 22, 18, "rubber", { isCarPart: true, label: "WHEEL" });
-  const wheelR = makeCircle(x + 40, y + 22, 18, "rubber", { isCarPart: true, label: "WHEEL" });
-  world.addBody(wheelL);
-  world.addBody(wheelR);
-  world.addPin(chassis, wheelL, x - 40, y + 22);
-  world.addPin(chassis, wheelR, x + 40, y + 22);
-  return { chassis, cabin, wheels: [wheelL, wheelR] };
+  const chassis = world.addBody(makeBox(x, y, 118, 24, 'steel', { isCar: true, isChassis: true }));
+  const cabin = world.addBody(makeBox(x, y - 24, 56, 24, 'rubber', { isCar: true }));
+  const wheelL = world.addBody(makeCircle(x - 40, y + 22, 18, 'rubber', { isCar: true, isWheel: true }));
+  const wheelR = world.addBody(makeCircle(x + 40, y + 22, 18, 'rubber', { isCar: true, isWheel: true }));
+  world.addPin(chassis, 0, -12, cabin, 0, 12);
+  world.addPin(chassis, -40, 22, wheelL, 0, 0);
+  world.addPin(chassis, 40, 22, wheelR, 0, 0);
+  world.addMotor(wheelL, 0);
+  world.addMotor(wheelR, 0);
+  return { chassis, cabin, wheelL, wheelR };
 }
 
-function buildTowerScene(world) {
-  addGround(world);
-  // A proud tower of wood and steel on the left, star crate on its crown.
-  const baseX = 330;
-  for (let row = 0; row < 5; row++) {
-    const y = GROUND_Y - 21 - row * 62;
-    const mat = row % 2 === 0 ? "wood" : "steel";
-    world.addBody(makeBox(baseX - 52, y, 40, 42, mat));
-    world.addBody(makeBox(baseX + 52, y, 40, 42, mat));
-    world.addBody(makeBox(baseX, y - 31, 168, 20, "wood"));
+function goalPad(x, y, w, label) {
+  return { x, y, w, h: 26, label: label || 'GOAL' };
+}
+
+// Tower: five storeys of paired blocks under planks, a star crate on the
+// crown, a wrecking ball on a spring, and the goal pad waiting at the right.
+function buildTower(world) {
+  staticBox(world, 640, GROUND_Y + 36, 1280, 72, 'stone');
+  const parts = [];
+  for (let i = 0; i < 5; i++) {
+    const by = GROUND_Y - 21 - i * 62;
+    parts.push(world.addBody(makeBox(330 - 52, by, 40, 42, 'wood')));
+    parts.push(world.addBody(makeBox(330 + 52, by, 40, 42, 'wood')));
+    parts.push(world.addBody(makeBox(330, GROUND_Y - 52 - i * 62, 168, 20, 'wood')));
   }
-  const crownY = GROUND_Y - 21 - 4 * 62 - 41;
-  const star = makeStarCrate(baseX, crownY - 32);
-  world.addBody(star);
-  // The player's wrecking kit: a steel wrecking ball on a spring, and balls.
-  const ball = makeCircle(620, 300, 30, "steel", { label: "WRECKER" });
-  world.addBody(ball);
-  const anchor = makeBox(620, 96, 26, 26, "steel", { isStatic: true, label: "CRANE" });
-  world.addBody(anchor);
-  world.addSpring(anchor, ball, 150, 900);
-  world.addBody(makeCircle(700, GROUND_Y - 18, 18, "rubber"));
-  world.addBody(makeCircle(742, GROUND_Y - 18, 18, "rubber"));
-  const goal = { x: 1010, y: GROUND_Y - 46, w: 190, h: 46 };
+  const star = world.addBody(makeStarCrate(330, GROUND_Y - 52 - 4 * 62 - 32));
+  const anchor = { x: 620, y: 96 };
+  const ball = world.addBody(makeCircle(620, 320, 30, 'steel'));
+  world.addSpring(null, anchor.x, anchor.y, ball, 0, 0, 210, 10000, 800);
   return {
-    id: "tower",
-    name: "CHALLENGE 1 · TOPPLE THE TOWER",
-    objective: "Get the golden STAR CRATE into the green GOAL pad!",
-    hint: "Swing the wrecking ball, drop bombs (B), or build a ram. Star in the pad = +1000.",
-    goal, star, kind: "star-in-goal",
+    name: 'tower',
+    title: 'Topple the Tower',
+    objective: 'Knock the gold star crate into the GOAL pad — bombs, balls and gravity are all fair game.',
+    goal: goalPad(1010, GROUND_Y, 190),
+    star,
+    ball,
+    anchor,
+    car: null,
+    extra: parts,
   };
 }
 
-function buildBridgeScene(world) {
-  // Two cliffs with a 300px gap; the car waits on the left cliff.
-  const cliffL = makeBox(330, GROUND_Y + 60, 420, 168, "stone", { isStatic: true, label: "CLIFF" });
-  const cliffR = makeBox(1090, GROUND_Y + 60, 300, 168, "stone", { isStatic: true, label: "CLIFF" });
-  world.addBody(cliffL);
-  world.addBody(cliffR);
-  const pit = makeBox(710, 712, 460, 16, "steel", { isStatic: true, label: "PIT" });
-  world.addBody(pit);
-  const car = buildCar(world, 430, GROUND_Y - 64);
-  // A starter pile of beams on the left cliff for bridge building.
+// Bridge: two stone cliffs over a pit, a pile of beams, and a car that has
+// to cross. The gap is 400 wide; the player bridges it.
+function buildBridge(world) {
+  staticBox(world, 270, 672, 540, 96, 'stone');       // left cliff, top y=624
+  staticBox(world, 1110, 672, 340, 96, 'stone');      // right cliff, top y=624
+  staticBox(world, 740, 712, 400, 16, 'stone');       // pit floor, top y=704
+  const pile = [];
   for (let i = 0; i < 4; i++) {
-    world.addBody(makeBox(235, GROUND_Y - 34 - i * 21, 190, 20, "wood"));
+    pile.push(world.addBody(makeBox(235, GROUND_Y - 24 - i * 21, 190, 20, 'wood')));
   }
-  world.addBody(makeBox(505, GROUND_Y - 46, 44, 44, "wood"));
-  const goal = { x: 1000, y: GROUND_Y - 64, w: 200, h: 40 };
+  const block = world.addBody(makeBox(505, 602, 44, 44, 'wood'));
+  const car = buildCar(world, 400, 584);
   return {
-    id: "bridge",
-    name: "CHALLENGE 2 · BRIDGE RUN",
-    objective: "Build a bridge, press DRIVE — the car must reach the GOAL flag!",
-    hint: "Pin the beam ends so the deck holds, then PLAY + DRIVE.",
-    goal, car, kind: "car-at-goal", goalX: 1010,
+    name: 'bridge',
+    title: 'Bridge Run',
+    objective: 'Build a bridge across the pit and DRIVE the car into the GOAL pad on the far cliff.',
+    goal: goalPad(1010, 624, 190),
+    goalX: 1010,
+    star: null,
+    ball: null,
+    car,
+    block,
+    extra: pile,
   };
 }
 
-function buildSmashScene(world) {
-  addGround(world);
-  // A stone shelf holding a bright pyramid of crates.
-  const shelf = makeBox(640, 470, 560, 26, "steel", { isStatic: true, label: "SHELF" });
-  world.addBody(shelf);
-  const onShelf = [];
-  const rows = [6, 5, 4, 3];
-  rows.forEach((count, row) => {
-    const y = 470 - 13 - 22 - row * 46;
-    for (let i = 0; i < count; i++) {
-      const x = 640 + (i - (count - 1) / 2) * 48;
-      const mat = row % 2 ? "steel" : "wood";
-      const b = makeBox(x, y, 44, 44, mat);
-      b.homeX = x; b.homeY = y;
-      world.addBody(b);
-      onShelf.push(b);
+// Smash: a pyramid of crates on a steel shelf, a star on top, a crane ball
+// on a spring. Knock crates 78px or more from home to score.
+function buildSmash(world) {
+  staticBox(world, 640, GROUND_Y + 36, 1280, 72, 'stone');
+  staticBox(world, 640, 470, 560, 26, 'steel');       // shelf
+  const crates = [];
+  for (let row = 0; row < 4; row++) {
+    const count = 6 - row;
+    const y = 435 - row * 46;
+    for (let j = 0; j < count; j++) {
+      const x = 640 + (j - (count - 1) / 2) * 46;
+      crates.push(world.addBody(makeBox(x, y, 44, 44, 'wood')));
     }
-  });
-  const star = makeStarCrate(640, 470 - 13 - 22 - 4 * 46 - 24);
-  world.addBody(star);
-  // Crane with a hanging wrecking ball on a spring, ready to swing.
-  const anchor = makeBox(300, 92, 26, 26, "steel", { isStatic: true, label: "CRANE" });
-  world.addBody(anchor);
-  const ball = makeCircle(430, 260, 32, "steel", { label: "WRECKER" });
-  world.addBody(ball);
-  world.addSpring(anchor, ball, 210, 1100);
+  }
+  const star = world.addBody(makeStarCrate(640, 253));
+  const anchor = { x: 300, y: 92 };
+  const ball = world.addBody(makeCircle(300, 300, 32, 'steel'));
+  world.addSpring(null, anchor.x, anchor.y, ball, 0, 0, 195, 10000, 800);
   return {
-    id: "smash",
-    name: "CHALLENGE 3 · PYRAMID SMASH",
-    objective: "Knock 10 or more crates off the shelf! Every crate down scores +100.",
-    hint: "Drag the wrecking ball back and let go — or bomb the shelf legs of your own tower.",
-    goal: null, onShelf, star, kind: "smash-count", smashTarget: 10,
+    name: 'smash',
+    title: 'Pyramid Smash',
+    objective: 'Smash the pyramid! Knock 10 crates 78px+ from home — each one is +100.',
+    goal: goalPad(1010, GROUND_Y, 190),
+    goalX: 1010,
+    star,
+    ball,
+    anchor,
+    car: null,
+    extra: crates,
+    crates,
+    smashTarget: 10,
   };
 }
 
-function buildFreeScene(world) {
-  addGround(world);
-  // A friendly starter kit scattered in the yard.
-  world.addBody(makeBox(360, GROUND_Y - 21, 44, 42, "wood"));
-  world.addBody(makeBox(410, GROUND_Y - 21, 44, 42, "wood"));
-  world.addBody(makeBox(385, GROUND_Y - 63, 44, 42, "steel"));
-  world.addBody(makeBox(385, GROUND_Y - 104, 150, 18, "wood"));
-  world.addBody(makeCircle(560, GROUND_Y - 20, 20, "rubber"));
-  world.addBody(makeCircle(610, GROUND_Y - 26, 26, "ice"));
-  const star = makeStarCrate(900, GROUND_Y - 22);
-  world.addBody(star);
-  const goal = { x: 1010, y: GROUND_Y - 46, w: 190, h: 46 };
+// Free Yard: a starter stack, a star and a goal, no rules at all.
+function buildFree(world) {
+  staticBox(world, 640, GROUND_Y + 36, 1280, 72, 'stone');
+  world.addBody(makeBox(300, GROUND_Y - 22, 60, 44, 'wood'));
+  world.addBody(makeBox(300, GROUND_Y - 66, 60, 44, 'wood'));
+  world.addBody(makeBox(330, GROUND_Y - 22, 44, 44, 'rubber'));
+  const star = world.addBody(makeStarCrate(520, GROUND_Y - 22));
   return {
-    id: "free",
-    name: "FREE YARD · SANDBOX",
-    objective: "No rules. Build it tall, build it weird — then knock it down.",
-    hint: "Tallest tower and biggest collapse both score. Press C for a car, B for a bomb.",
-    goal, star, kind: "star-in-goal",
+    name: 'free',
+    title: 'Free Yard',
+    objective: 'No rules. Build, break, launch — the yard is yours.',
+    goal: goalPad(1010, GROUND_Y, 190),
+    star,
+    ball: null,
+    car: null,
+    extra: [],
   };
 }
 
-export function buildScene(world, sceneId) {
-  world.clearDynamics();
-  world.bodies = [];
-  world.pins = [];
-  world.springs = [];
-  world.motors = [];
-  if (sceneId === "bridge") return buildBridgeScene(world);
-  if (sceneId === "smash") return buildSmashScene(world);
-  if (sceneId === "free") return buildFreeScene(world);
-  return buildTowerScene(world);
+export const SCENE_BUILDERS = {
+  tower: buildTower,
+  bridge: buildBridge,
+  smash: buildSmash,
+  free: buildFree,
+};
+
+export const SCENE_ORDER = ['tower', 'bridge', 'smash', 'free'];
+
+export function createScene(name) {
+  const world = new PhysicsWorld();
+  const scene = SCENE_BUILDERS[name](world);
+  scene.world = world;
+  return scene;
 }

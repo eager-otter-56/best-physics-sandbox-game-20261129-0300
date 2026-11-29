@@ -1,35 +1,34 @@
-// materials.js — the build materials of the Crashworks Yard.
-// Each material trades density, grip and bounce differently, so a beam of
-// steel behaves nothing like a beam of ice: that contrast is the sandbox.
-
+// Materials: density, friction and restitution per build material, plus the
+// colours the renderer uses. Density feeds mass (area * density * 0.01).
 export const MATERIALS = {
   wood: {
-    id: "wood", label: "WOOD", density: 0.85, friction: 0.62, restitution: 0.08,
-    fill: "#c98d4b", edge: "#8a5a24", dark: "#a06c30", light: "#e8b877",
+    id: 'wood', name: 'Wood', density: 0.6, friction: 0.5, restitution: 0.08,
+    fill: '#b07a3e', edge: '#7d5426', light: '#d9a55f', dark: '#8a5c2a',
   },
   steel: {
-    id: "steel", label: "STEEL", density: 2.6, friction: 0.38, restitution: 0.22,
-    fill: "#9fb2c8", edge: "#5d7189", dark: "#74879e", light: "#cfdcec",
+    id: 'steel', name: 'Steel', density: 2.0, friction: 0.38, restitution: 0.05,
+    fill: '#8d99a8', edge: '#5c6673', light: '#c3ccd6', dark: '#6b7683',
   },
   rubber: {
-    id: "rubber", label: "RUBBER", density: 0.7, friction: 0.95, restitution: 0.78,
-    fill: "#3d4457", edge: "#232837", dark: "#2c3140", light: "#59637c",
+    id: 'rubber', name: 'Rubber', density: 0.8, friction: 0.95, restitution: 0.32,
+    fill: '#33373d', edge: '#1d2024', light: '#565d66', dark: '#23262b',
   },
   ice: {
-    id: "ice", label: "ICE", density: 0.95, friction: 0.05, restitution: 0.3,
-    fill: "#bfe8f7", edge: "#6fb6d4", dark: "#93cfe8", light: "#eafaff",
+    id: 'ice', name: 'Ice', density: 0.5, friction: 0.05, restitution: 0.12,
+    fill: '#a8d8e8', edge: '#6fa8bd', light: '#d6f0f8', dark: '#7fb8cc',
   },
   gold: {
-    id: "gold", label: "STAR CRATE", density: 1.1, friction: 0.55, restitution: 0.12,
-    fill: "#ffd94d", edge: "#c9930a", dark: "#eab615", light: "#ffef9e",
+    id: 'gold', name: 'Gold', density: 1.2, friction: 0.45, restitution: 0.1,
+    fill: '#e8b73a', edge: '#a67c14', light: '#ffd968', dark: '#c08f1d',
   },
   stone: {
-    id: "stone", label: "STONE", density: 2.1, friction: 0.8, restitution: 0.04,
-    fill: "#8d8d96", edge: "#5b5b64", dark: "#6f6f78", light: "#b5b5bd",
+    id: 'stone', name: 'Stone', density: 3.0, friction: 0.7, restitution: 0.0,
+    fill: '#7a756c', edge: '#57534a', light: '#9a948a', dark: '#5f5b52',
   },
 };
 
-export const BUILD_MATERIAL_IDS = ["wood", "steel", "rubber", "ice"];
+// The four materials the player can pick in the toolbar.
+export const BUILD_MATERIAL_IDS = ['wood', 'steel', 'rubber', 'ice'];
 
 export function materialById(id) {
   return MATERIALS[id] || MATERIALS.wood;

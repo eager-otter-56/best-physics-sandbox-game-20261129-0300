@@ -1,74 +1,89 @@
-// audio.js — synthesized sound effects with WebAudio. No audio files:
-// thuds are filtered noise bursts, clicks are square blips, the win jingle
-// is a little arpeggio. Everything starts on the first user gesture.
-
+// SoundKit: synthesized WebAudio effects only — no audio files. Every call
+// is guarded so the game still runs where AudioContext is unavailable
+// (headless screenshots included).
 export class SoundKit {
   constructor() {
     this.ctx = null;
     this.lastThud = 0;
-  }
-
-  unlock() {
-    if (this.ctx) {
-      if (this.ctx.state === "suspended") this.ctx.resume();
-      return;
-    }
     try {
-      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
-    } catch (e) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) this.ctx = new AC();
+    } catch {
       this.ctx = null;
     }
   }
 
-  tone(freq, dur, type, gain, when = 0, slideTo = 0) {
-    if (!this.ctx) return;
-    const t = this.ctx.currentTime + when;
-    const osc = this.ctx.createOscillator();
-    const g = this.ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, t);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
-    g.gain.setValueAtTime(gain, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    osc.connect(g); g.connect(this.ctx.destination);
-    osc.start(t); osc.stop(t + dur + 0.02);
+  resume() {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
   }
 
-  noise(dur, gain, cutoff) {
+  tone(freq, dur, type, vol, slideTo) {
     if (!this.ctx) return;
-    const t = this.ctx.currentTime;
-    const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
-    const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    const src = this.ctx.createBufferSource();
-    src.buffer = buffer;
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = "lowpass"; filter.frequency.value = cutoff;
-    const g = this.ctx.createGain();
-    g.gain.setValueAtTime(gain, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    src.connect(filter); filter.connect(g); g.connect(this.ctx.destination);
-    src.start(t);
+    try {
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type || 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
+      gain.gain.setValueAtTime(vol || 0.12, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    } catch { /* silent */ }
   }
 
-  click() { this.tone(660, 0.06, "square", 0.08); }
-  place() { this.tone(220, 0.09, "triangle", 0.16); this.noise(0.05, 0.06, 900); }
+  noise(dur, vol, lowpass) {
+    if (!this.ctx) return;
+    try {
+      const t = this.ctx.currentTime;
+      const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+      const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(vol || 0.2, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      let node = src;
+      if (lowpass) {
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = lowpass;
+        src.connect(filter);
+        node = filter;
+      }
+      node.connect(gain);
+      gain.connect(this.ctx.destination);
+      src.start(t);
+    } catch { /* silent */ }
+  }
+
+  click() { this.tone(660, 0.06, 'square', 0.06); }
+  place() { this.tone(220, 0.09, 'triangle', 0.12); this.noise(0.05, 0.08, 1200); }
+  erase() { this.tone(440, 0.12, 'sawtooth', 0.07, 110); }
+  spring() { this.tone(300, 0.16, 'sine', 0.1, 720); }
   thud(strength) {
-    const now = performance.now();
+    const now = Date.now();
     if (now - this.lastThud < 70) return;
     this.lastThud = now;
-    this.noise(0.12, 0.12 + strength * 0.2, 300 + strength * 500);
-    this.tone(70 + strength * 40, 0.1, "sine", 0.12 * strength + 0.03);
+    this.noise(0.09, Math.min(0.25, 0.05 + (strength || 0) * 0.02), 500);
+    this.tone(90, 0.1, 'sine', 0.12, 45);
   }
   boom() {
-    this.noise(0.55, 0.5, 900);
-    this.tone(120, 0.5, "sine", 0.4, 0, 34);
+    this.noise(0.5, 0.4, 900);
+    this.tone(70, 0.5, 'sine', 0.3, 30);
   }
-  spring() { this.tone(300, 0.18, "sine", 0.1, 0, 620); }
   win() {
     const notes = [523, 659, 784, 1047];
-    notes.forEach((n, i) => this.tone(n, 0.22, "triangle", 0.16, i * 0.11));
+    notes.forEach((f, i) => {
+      setTimeout(() => this.tone(f, 0.22, 'triangle', 0.14), i * 110);
+    });
   }
-  lose() { this.tone(220, 0.3, "sawtooth", 0.08, 0, 110); }
+  lose() { this.tone(300, 0.5, 'sawtooth', 0.08, 90); }
 }
