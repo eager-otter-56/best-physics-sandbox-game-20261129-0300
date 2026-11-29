@@ -1,68 +1,67 @@
-// Hand-in for "Topple & Torque — Crashworks Yard", the physics sandbox game
-// built for the make.fun best-physics-sandbox-game-20261129-0300 bounty.
+// Hand-in program for "Topple & Torque — Crashworks Yard" (make.fun physics
+// sandbox bounty). It stages this repository's game/ and screenshots/ into
+// the output directory and writes the dossier the scorer compares against.
 //
-// What this program does, in three steps:
-//   1. Takes the game (game/) and its four screenshots (screenshots/) from the
-//      repository this file sits in and copies them into the output directory.
-//   2. Asks the kit's vendor library (vendor/makefun-game.ts) to describe that
-//      output directory as a dossier: a canonical JSON record of the game's
-//      files and screenshots.
-//   3. Writes that dossier as dossier.json next to the copied files.
-//
-// The output directory comes from MAKEFUN_OUTPUT_DIR, or /output when the
-// variable is unset. The program finds the repository from its own location,
-// never from the working directory, so it runs the same from anywhere. It
-// only uses the Node standard library and the kit's vendor file, and it
-// leaves no trace of itself in the output: the dossier is built purely from
-// the copied game and screenshots, so two runs write byte-identical files.
+// Two properties matter here:
+//   * The output directory itself is never deleted. The grader mounts it,
+//     and removing a mount point fails; only its contents are cleared.
+//   * Clearing is repeat-safe. cpSync preserves the read-only modes of the
+//     source checkout, so a tree staged by an earlier run may contain
+//     directories nobody may write to. Before anything is removed — and
+//     again right after copying — every staged path is made writable, so
+//     this program can run any number of times against the same output.
 
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
-// The caps the bounty scores with: at most four screenshots of at most
-// 256 KiB each, a dossier text of at most 160 KiB, and a game tree of at
-// most 993 entries and 48 MiB. The game cap is 993, not 1000, because the
-// grader counts the output directory's own entries alongside the game's:
-// 993 game entries plus game/, screenshots/ and its four files, and
-// dossier.json come to exactly 1000.
-const DOSSIER_CAPS = {
+// This file sits at the repository root, so its own location names the root
+// no matter which directory the program is launched from.
+const root = dirname(fileURLToPath(import.meta.url));
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// Give a staged path owner-writable modes, directories first so their
+// children can be reached: directories 0o755, plain files 0o644. Anything
+// else (a link, a socket) is left alone; removal does not need its mode.
+function makeWritable(path: string): void {
+  const info = lstatSync(path);
+  if (info.isDirectory()) {
+    chmodSync(path, 0o755);
+    for (const name of readdirSync(path)) makeWritable(join(path, name));
+  } else if (info.isFile()) {
+    chmodSync(path, 0o644);
+  }
+}
+
+// Empty the output directory without touching the directory itself: each
+// entry is made writable (an earlier run may have staged read-only copies)
+// and then removed.
+function clearContents(dir: string): void {
+  for (const name of readdirSync(dir)) {
+    const entry = join(dir, name);
+    makeWritable(entry);
+    rmSync(entry, { recursive: true, force: true });
+  }
+}
+
+mkdirSync(outDir, { recursive: true });
+clearContents(outDir);
+
+for (const part of ['game', 'screenshots']) {
+  const staged = join(outDir, part);
+  cpSync(join(root, part), staged, { recursive: true });
+  // The copies inherit the checkout's read-only modes; loosen them now so a
+  // later run's clear step can always take them away again.
+  makeWritable(staged);
+}
+
+const dossier = buildDossier(outDir, {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
-};
+});
+writeFileSync(join(outDir, 'dossier.json'), dossier);
 
-/** The two trees every entry hands in, in the order they are copied. */
-const HAND_IN_TREES = ['game', 'screenshots'];
-
-function main(): void {
-  // The repository root is the directory this file lives in.
-  const repoRoot = dirname(fileURLToPath(import.meta.url));
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-  // Start from a clean output directory so a stale file from an earlier run
-  // can never leak into the hand-in.
-  rmSync(outDir, { recursive: true, force: true });
-  mkdirSync(outDir, { recursive: true });
-
-  for (const tree of HAND_IN_TREES) {
-    const source = join(repoRoot, tree);
-    if (!existsSync(source)) {
-      throw new Error(`main.ts: the repository holds no ${tree}/ to hand in`);
-    }
-    cpSync(source, join(outDir, tree), { recursive: true });
-  }
-
-  // The dossier is computed from the output directory, so it describes
-  // exactly what the grader will see.
-  const dossier = buildDossier(outDir, DOSSIER_CAPS);
-  writeFileSync(join(outDir, 'dossier.json'), dossier);
-
-  console.log(
-    `handed in ${HAND_IN_TREES.join(' + ')} and dossier.json (${dossier.length} bytes) to ${outDir}`,
-  );
-}
-
-main();
+console.log(`topple-and-torque: staged game/ and screenshots/ in ${outDir}; dossier.json ${dossier.length} bytes`);
